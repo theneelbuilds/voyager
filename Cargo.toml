@@ -1,0 +1,46 @@
+[package]
+name = "voyager"
+version = "0.1.0"
+edition = "2024"
+description = "Lightweight Rust agent harness for the terminal"
+license = "MIT"
+
+[dependencies]
+anyhow = "1.0.105"
+# clap: argument parsing. "derive" generates the parser from the CLI struct.
+clap = { version = "4.6.10", features = ["derive"] }
+# reqwest: HTTP client for provider APIs.
+# - default-features = false: drops the native-TLS/OpenSSL stack and unused helpers.
+# - "json": serialise/deserialise request and error bodies.
+# - "stream": incremental response bodies, required for streaming completions.
+# - "rustls-tls": TLS via rustls, so no system OpenSSL is required.
+reqwest = { version = "0.12", default-features = false, features = [
+    "json",
+    "stream",
+    "rustls-tls",
+] }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.157"
+thiserror = "2.0.21"
+# tokio: async runtime. Only the features the harness actually uses; "full"
+# pulls in net, signal, fs, time drivers and macros for unused APIs.
+tokio = { version = "1.54.1", features = [
+    "rt-multi-thread",
+    "macros",
+    "io-util",
+    "io-std",
+    "process",
+    "time",
+    "sync",
+    "fs",
+] }
+tracing = "0.1.44"
+# tracing-subscriber: opt-in structured logging; "env-filter" enables RUST_LOG.
+tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"
