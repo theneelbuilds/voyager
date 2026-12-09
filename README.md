@@ -98,6 +98,32 @@ escapes.
 API keys are read from the environment only; they are never written to the
 config file, printed in `--debug` output or included in error messages.
 
+## Providers
+
+Set `VOYAGER_PROVIDER` (or `--provider`) to one of `openai`, `openrouter`,
+`anthropic`, or `ollama`. API keys come from the environment only.
+
+```bash
+# OpenAI (default)
+export OPENAI_API_KEY=sk-...
+./target/release/voyager --provider openai --model gpt-4o-mini
+
+# OpenRouter
+export OPENROUTER_API_KEY=sk-or-...
+VOYAGER_BASE_URL=https://openrouter.ai/api/v1 ./target/release/voyager --provider openrouter --model openai/gpt-4o-mini
+
+# Anthropic
+export ANTHROPIC_API_KEY=sk-ant-...
+./target/release/voyager --provider anthropic --model claude-3-5-sonnet-latest
+
+# Ollama (local)
+ollama serve
+ollama pull qwen3:0.6b
+VOYAGER_BASE_URL=http://localhost:11434/v1 ./target/release/voyager --provider ollama --model qwen3:0.6b
+```
+
+Note: `.env` files are not auto-loaded; export variables or prefix the command.
+
 ## Development
 
 ```bash
