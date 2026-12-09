@@ -5,11 +5,13 @@ mod cli;
 mod commands;
 mod config;
 mod context;
+mod hooks;
 mod logging;
 mod permissions;
 mod providers;
 mod sessions;
 mod skills;
+mod subagents;
 mod tools;
 
 #[cfg(test)]

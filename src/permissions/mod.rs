@@ -5,6 +5,7 @@
 //! path boundaries can be bypassed by a tool.
 
 pub mod policy;
+pub mod sandbox;
 
 use std::io;
 use std::path::{Component, Path, PathBuf};
