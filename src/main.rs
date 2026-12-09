@@ -1,17 +1,22 @@
 //! Voyager: a lightweight AI agent harness for the terminal.
 
+mod agent;
 mod cli;
 mod config;
 mod logging;
+mod permissions;
 mod providers;
+mod tools;
+
+#[cfg(test)]
+mod test_support;
 
 use anyhow::Result;
 use clap::Parser;
-use tokio::io::AsyncWriteExt;
+use std::path::PathBuf;
 
 use cli::{Cli, Command};
 use config::Settings;
-use providers::{ChatRequest, Message, StreamEvent};
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -19,6 +24,9 @@ async fn main() -> Result<()> {
 
     let mut settings = Settings::load()?;
     settings.apply_overrides(cli.provider.as_deref(), cli.model.as_deref());
+    if cli.auto_approve {
+        settings.auto_approve = true;
+    }
 
     logging::init(cli.debug, settings.api_key.as_deref());
 
@@ -41,56 +49,23 @@ async fn main() -> Result<()> {
         return Ok(());
     }
 
+    // Determine workspace root (current directory)
+    let workspace_root = std::env::current_dir()
+        .unwrap_or_else(|_| PathBuf::from("."))
+        .to_string_lossy()
+        .to_string();
+
+    let agent = agent::Agent::new(settings)?;
+
     match cli.command {
-        Some(Command::Chat) => run_interactive(&settings),
+        Some(Command::Chat) => agent.run_interactive(&workspace_root).await,
         None => match cli.prompt.as_deref() {
-            Some(prompt) => run_once(&settings, prompt).await,
-            None => run_interactive(&settings),
+            // `run_once` streams the response through the terminal UI.
+            Some(prompt) => {
+                agent.run_once(&workspace_root, prompt).await?;
+                Ok(())
+            }
+            None => agent.run_interactive(&workspace_root).await,
         },
     }
-}
-
-/// Stream a single prompt to the configured provider and print the answer.
-///
-/// This is the smallest end-to-end use of the provider layer; the agent loop
-/// and tool execution arrive in Phase 2 and Phase 3.
-async fn run_once(settings: &Settings, prompt: &str) -> Result<()> {
-    let provider = providers::build(settings)?;
-    let request = ChatRequest::new(vec![Message::user(prompt)]);
-    let mut events = provider.chat_stream(request).await?;
-
-    let mut stdout = tokio::io::stdout();
-    while let Some(event) = events.recv().await {
-        match event? {
-            StreamEvent::TextDelta(text) => {
-                stdout.write_all(text.as_bytes()).await?;
-                stdout.flush().await?;
-            }
-            StreamEvent::ToolCallDelta { index, name, .. } => {
-                tracing::debug!(
-                    index,
-                    name = name.as_deref().unwrap_or(""),
-                    "ignoring tool call; tools arrive in Phase 3"
-                );
-            }
-            StreamEvent::Done => break,
-            StreamEvent::Error { message } => anyhow::bail!("provider stream error: {message}"),
-        }
-    }
-
-    stdout.write_all(b"\n").await?;
-    stdout.flush().await?;
-    Ok(())
-}
-
-fn run_interactive(settings: &Settings) -> Result<()> {
-    println!(
-        "voyager {} — provider: {}, model: {}",
-        env!("CARGO_PKG_VERSION"),
-        settings.provider,
-        settings.model
-    );
-    println!("The interactive agent loop is not implemented yet (Phase 2).");
-    println!("Send a one-shot prompt instead: voyager \"your prompt\"");
-    Ok(())
 }

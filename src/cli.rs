@@ -32,6 +32,10 @@ pub struct Cli {
     #[arg(long)]
     pub list_sessions: bool,
 
+    /// Approve every tool whose permission policy is `ask` without prompting.
+    #[arg(long)]
+    pub auto_approve: bool,
+
     /// Enable debug logging. `RUST_LOG` also opts in and takes precedence.
     #[arg(long)]
     pub debug: bool,
@@ -102,6 +106,17 @@ mod tests {
             !Cli::try_parse_from(["voyager"])
                 .expect("should parse")
                 .debug
+        );
+    }
+
+    #[test]
+    fn parses_auto_approve_flag() {
+        let cli = Cli::try_parse_from(["voyager", "--auto-approve"]).expect("should parse");
+        assert!(cli.auto_approve);
+        assert!(
+            !Cli::try_parse_from(["voyager"])
+                .expect("should parse")
+                .auto_approve
         );
     }
 

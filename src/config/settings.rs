@@ -9,6 +9,7 @@
 //! API keys are never read from the config file: they come from the
 //! environment only and are redacted from `Debug` output and logs.
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::fs;
 use std::path::PathBuf;
@@ -16,6 +17,8 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use serde::Deserialize;
+
+use crate::permissions::policy::Decision;
 
 /// Default provider name.
 pub const DEFAULT_PROVIDER: &str = "openai";
@@ -38,6 +41,8 @@ pub const ENV_BASE_URL: &str = "VOYAGER_BASE_URL";
 pub const ENV_TIMEOUT: &str = "VOYAGER_TIMEOUT";
 /// Environment variable overriding the agent iteration limit.
 pub const ENV_MAX_ITERATIONS: &str = "VOYAGER_MAX_ITERATIONS";
+/// Environment variable enabling automatic approval of `ask` tools.
+pub const ENV_AUTO_APPROVE: &str = "VOYAGER_AUTO_APPROVE";
 /// Environment variable holding the API key.
 pub const ENV_API_KEY: &str = "VOYAGER_API_KEY";
 /// Conventional fallback variable for the API key.
@@ -57,6 +62,14 @@ pub struct Settings {
     pub timeout: u64,
     /// Maximum agent loop iterations.
     pub max_iterations: u32,
+    /// Automatically approve tools whose policy is `ask`. Off by default.
+    pub auto_approve: bool,
+    /// Per-tool permission overrides (`allow`, `ask` or `deny`).
+    #[serde(default)]
+    pub permissions: BTreeMap<String, Decision>,
+    /// Fallback decision for tools without an explicit entry.
+    #[serde(default)]
+    pub default_permission: Option<Decision>,
     /// API key, sourced from the environment and never persisted or printed.
     #[serde(skip)]
     pub api_key: Option<String>,
@@ -70,6 +83,9 @@ impl Default for Settings {
             base_url: DEFAULT_BASE_URL.to_string(),
             timeout: DEFAULT_TIMEOUT_SECS,
             max_iterations: DEFAULT_MAX_ITERATIONS,
+            auto_approve: false,
+            permissions: BTreeMap::new(),
+            default_permission: None,
             api_key: None,
         }
     }
@@ -83,6 +99,9 @@ impl fmt::Debug for Settings {
             .field("base_url", &self.base_url)
             .field("timeout", &self.timeout)
             .field("max_iterations", &self.max_iterations)
+            .field("auto_approve", &self.auto_approve)
+            .field("permissions", &self.permissions)
+            .field("default_permission", &self.default_permission)
             .field("api_key", &self.api_key.as_ref().map(|_| "<redacted>"))
             .finish()
     }
@@ -139,6 +158,11 @@ impl Settings {
                 format!("{ENV_MAX_ITERATIONS} must be a whole number, got {value:?}")
             })?;
         }
+        if let Some(value) = non_empty(get(ENV_AUTO_APPROVE)) {
+            self.auto_approve = parse_bool(&value).with_context(|| {
+                format!("{ENV_AUTO_APPROVE} must be true or false, got {value:?}")
+            })?;
+        }
         if let Some(key) =
             non_empty(get(ENV_API_KEY)).or_else(|| non_empty(get(ENV_API_KEY_FALLBACK)))
         {
@@ -183,6 +207,14 @@ fn non_empty(value: Option<String>) -> Option<String> {
     value.filter(|value| !value.trim().is_empty())
 }
 
+fn parse_bool(value: &str) -> Result<bool> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" => Ok(true),
+        "0" | "false" | "no" | "off" => Ok(false),
+        other => anyhow::bail!("unrecognised boolean {other:?}"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -208,6 +240,9 @@ mod tests {
         assert_eq!(settings.base_url, "https://api.openai.com/v1");
         assert_eq!(settings.timeout, 120);
         assert_eq!(settings.max_iterations, 25);
+        assert!(!settings.auto_approve);
+        assert!(settings.permissions.is_empty());
+        assert!(settings.default_permission.is_none());
         assert!(settings.api_key.is_none());
     }
 
@@ -298,6 +333,51 @@ mod tests {
             ]))
             .expect("env applies");
         assert_eq!(settings.api_key.as_deref(), Some("sk-primary"));
+    }
+
+    #[test]
+    fn auto_approve_from_json_and_environment() {
+        let settings = Settings::from_json_str(r#"{"auto_approve": true}"#).expect("valid config");
+        assert!(settings.auto_approve);
+
+        let mut settings = Settings::default();
+        settings
+            .apply_env(env(&[(ENV_AUTO_APPROVE, "yes")]))
+            .expect("env applies");
+        assert!(settings.auto_approve);
+
+        let mut settings = Settings::default();
+        assert!(
+            settings
+                .apply_env(env(&[(ENV_AUTO_APPROVE, "maybe")]))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn permission_overrides_parse_from_json() {
+        let settings = Settings::from_json_str(
+            r#"{
+                "permissions": { "run_command": "deny", "write_file": "allow" },
+                "default_permission": "ask"
+            }"#,
+        )
+        .expect("valid config");
+
+        assert_eq!(
+            settings.permissions.get("run_command"),
+            Some(&Decision::Deny)
+        );
+        assert_eq!(
+            settings.permissions.get("write_file"),
+            Some(&Decision::Allow)
+        );
+        assert_eq!(settings.default_permission, Some(Decision::Ask));
+    }
+
+    #[test]
+    fn invalid_permission_decision_is_rejected() {
+        assert!(Settings::from_json_str(r#"{"permissions":{"run_command":"sometimes"}}"#).is_err());
     }
 
     #[test]
