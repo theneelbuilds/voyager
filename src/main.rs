@@ -2,12 +2,14 @@
 
 mod agent;
 mod cli;
+mod commands;
 mod config;
 mod context;
 mod logging;
 mod permissions;
 mod providers;
 mod sessions;
+mod skills;
 mod tools;
 
 #[cfg(test)]

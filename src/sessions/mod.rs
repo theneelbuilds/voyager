@@ -1,5 +1,6 @@
 //! Session persistence, autosave and resume support.
 
+pub mod checkpoint;
 pub mod storage;
 
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -9,6 +10,7 @@ use anyhow::Result;
 
 use crate::providers::{Message, Role};
 
+pub use checkpoint::{Checkpoint, CheckpointStore};
 pub use storage::{Session, SessionStore, SessionSummary, ToolExecution};
 
 /// Current Unix time in seconds.

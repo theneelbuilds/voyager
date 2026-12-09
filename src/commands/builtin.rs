@@ -92,7 +92,9 @@ pub fn execute(
             CommandOutcome::action(CommandAction::Sessions(parsed.argument.clone()))
         }
         SlashCommand::Compact => CommandOutcome::action(CommandAction::Compact),
-        SlashCommand::Rewind => CommandOutcome::action(CommandAction::Rewind(parsed.argument.clone())),
+        SlashCommand::Rewind => {
+            CommandOutcome::action(CommandAction::Rewind(parsed.argument.clone()))
+        }
         SlashCommand::Clear => {
             let system = conversation
                 .messages
@@ -111,7 +113,11 @@ pub fn execute(
         }
         SlashCommand::Debug => {
             *debug_enabled = !*debug_enabled;
-            let state = if *debug_enabled { "enabled" } else { "disabled" };
+            let state = if *debug_enabled {
+                "enabled"
+            } else {
+                "disabled"
+            };
             CommandOutcome::message(
                 CommandAction::Continue,
                 format!("Debug diagnostics {state}."),
@@ -145,7 +151,14 @@ mod tests {
     fn help_documents_state_effects_and_rewind_caveat() {
         let help = help_text();
         for command in [
-            "/help", "/sessions", "/compact", "/rewind", "/clear", "/debug", "/exit", "/quit",
+            "/help",
+            "/sessions",
+            "/compact",
+            "/rewind",
+            "/clear",
+            "/debug",
+            "/exit",
+            "/quit",
         ] {
             assert!(help.contains(command), "missing {command}");
         }
@@ -158,22 +171,13 @@ mod tests {
     fn clear_keeps_the_system_message_and_resets_iterations() {
         let mut conversation = conversation();
         conversation.next_iteration();
-        let outcome = execute(
-            &parsed(SlashCommand::Clear),
-            &mut conversation,
-            &mut false,
-        );
+        let outcome = execute(&parsed(SlashCommand::Clear), &mut conversation, &mut false);
 
         assert_eq!(outcome.action, CommandAction::Continue);
         assert_eq!(conversation.messages.len(), 1);
         assert_eq!(conversation.messages[0].content, "system instructions");
         assert_eq!(conversation.iterations, 0);
-        assert!(
-            outcome
-                .message
-                .expect("message")
-                .contains("not reverted")
-        );
+        assert!(outcome.message.expect("message").contains("not reverted"));
     }
 
     #[test]
@@ -181,11 +185,19 @@ mod tests {
         let mut conversation = conversation();
         let mut enabled = false;
 
-        let first = execute(&parsed(SlashCommand::Debug), &mut conversation, &mut enabled);
+        let first = execute(
+            &parsed(SlashCommand::Debug),
+            &mut conversation,
+            &mut enabled,
+        );
         assert!(enabled);
         assert_eq!(first.action, CommandAction::Continue);
 
-        execute(&parsed(SlashCommand::Debug), &mut conversation, &mut enabled);
+        execute(
+            &parsed(SlashCommand::Debug),
+            &mut conversation,
+            &mut enabled,
+        );
         assert!(!enabled);
     }
 
@@ -215,7 +227,10 @@ mod tests {
             &mut conversation,
             &mut enabled,
         );
-        assert_eq!(outcome.action, CommandAction::Rewind(Some("42".to_string())));
+        assert_eq!(
+            outcome.action,
+            CommandAction::Rewind(Some("42".to_string()))
+        );
     }
 
     #[test]
