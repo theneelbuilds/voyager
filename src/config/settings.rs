@@ -30,6 +30,8 @@ pub const DEFAULT_BASE_URL: &str = "https://api.openai.com/v1";
 pub const DEFAULT_TIMEOUT_SECS: u64 = 120;
 /// Default cap on agent loop iterations (enforced from Phase 2 onward).
 pub const DEFAULT_MAX_ITERATIONS: u32 = 25;
+/// Default context budget, estimated as characters / 4.
+pub const DEFAULT_MAX_CONTEXT_TOKENS: usize = 32_000;
 
 /// Environment variable overriding the configured provider.
 pub const ENV_PROVIDER: &str = "VOYAGER_PROVIDER";
@@ -41,6 +43,8 @@ pub const ENV_BASE_URL: &str = "VOYAGER_BASE_URL";
 pub const ENV_TIMEOUT: &str = "VOYAGER_TIMEOUT";
 /// Environment variable overriding the agent iteration limit.
 pub const ENV_MAX_ITERATIONS: &str = "VOYAGER_MAX_ITERATIONS";
+/// Environment variable overriding the estimated context budget.
+pub const ENV_MAX_CONTEXT_TOKENS: &str = "VOYAGER_MAX_CONTEXT_TOKENS";
 /// Environment variable enabling automatic approval of `ask` tools.
 pub const ENV_AUTO_APPROVE: &str = "VOYAGER_AUTO_APPROVE";
 /// Environment variable holding the API key.
@@ -62,6 +66,8 @@ pub struct Settings {
     pub timeout: u64,
     /// Maximum agent loop iterations.
     pub max_iterations: u32,
+    /// Estimated context budget, in tokens (characters / 4).
+    pub max_context_tokens: usize,
     /// Automatically approve tools whose policy is `ask`. Off by default.
     pub auto_approve: bool,
     /// Per-tool permission overrides (`allow`, `ask` or `deny`).
@@ -83,6 +89,7 @@ impl Default for Settings {
             base_url: DEFAULT_BASE_URL.to_string(),
             timeout: DEFAULT_TIMEOUT_SECS,
             max_iterations: DEFAULT_MAX_ITERATIONS,
+            max_context_tokens: DEFAULT_MAX_CONTEXT_TOKENS,
             auto_approve: false,
             permissions: BTreeMap::new(),
             default_permission: None,
@@ -99,6 +106,7 @@ impl fmt::Debug for Settings {
             .field("base_url", &self.base_url)
             .field("timeout", &self.timeout)
             .field("max_iterations", &self.max_iterations)
+            .field("max_context_tokens", &self.max_context_tokens)
             .field("auto_approve", &self.auto_approve)
             .field("permissions", &self.permissions)
             .field("default_permission", &self.default_permission)
@@ -156,6 +164,11 @@ impl Settings {
         if let Some(value) = non_empty(get(ENV_MAX_ITERATIONS)) {
             self.max_iterations = value.parse().with_context(|| {
                 format!("{ENV_MAX_ITERATIONS} must be a whole number, got {value:?}")
+            })?;
+        }
+        if let Some(value) = non_empty(get(ENV_MAX_CONTEXT_TOKENS)) {
+            self.max_context_tokens = value.parse().with_context(|| {
+                format!("{ENV_MAX_CONTEXT_TOKENS} must be a whole number, got {value:?}")
             })?;
         }
         if let Some(value) = non_empty(get(ENV_AUTO_APPROVE)) {
@@ -240,6 +253,7 @@ mod tests {
         assert_eq!(settings.base_url, "https://api.openai.com/v1");
         assert_eq!(settings.timeout, 120);
         assert_eq!(settings.max_iterations, 25);
+        assert_eq!(settings.max_context_tokens, DEFAULT_MAX_CONTEXT_TOKENS);
         assert!(!settings.auto_approve);
         assert!(settings.permissions.is_empty());
         assert!(settings.default_permission.is_none());
@@ -309,6 +323,26 @@ mod tests {
                 .apply_env(env(&[(ENV_MAX_ITERATIONS, "-1")]))
                 .is_err()
         );
+
+        let mut settings = Settings::default();
+        assert!(
+            settings
+                .apply_env(env(&[(ENV_MAX_CONTEXT_TOKENS, "lots")]))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn max_context_tokens_come_from_json_and_environment() {
+        let settings =
+            Settings::from_json_str(r#"{"max_context_tokens": 4096}"#).expect("valid config");
+        assert_eq!(settings.max_context_tokens, 4096);
+
+        let mut settings = Settings::default();
+        settings
+            .apply_env(env(&[(ENV_MAX_CONTEXT_TOKENS, "8192")]))
+            .expect("env applies");
+        assert_eq!(settings.max_context_tokens, 8192);
     }
 
     #[test]

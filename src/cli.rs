@@ -24,11 +24,11 @@ pub struct Cli {
     #[arg(long, global = true, value_name = "PROVIDER")]
     pub provider: Option<String>,
 
-    /// Resume a saved session (parsed only; sessions arrive in Phase 5).
+    /// Resume a saved session.
     #[arg(long, value_name = "SESSION_ID")]
     pub resume: Option<String>,
 
-    /// List saved sessions (parsed only; sessions arrive in Phase 5).
+    /// List saved sessions and exit.
     #[arg(long)]
     pub list_sessions: bool,
 

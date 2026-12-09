@@ -8,16 +8,19 @@ The goal is to create a minimal coding agent similar in core functionality to Cl
 
 ## Status
 
-Phases 1–3 are implemented: CLI, configuration, the provider abstraction and an
-OpenAI-compatible streaming provider, the agent execution loop, and the
-filesystem, search and shell tools with workspace boundaries and permissions.
-Sessions, context compaction and the remaining providers are not implemented
-yet.
+Phases 1–5 are implemented: CLI, configuration, the provider abstraction and an
+OpenAI-compatible streaming provider, the agent execution loop, the filesystem,
+search and shell tools with workspace boundaries and permissions, context
+management with compaction, and JSON session persistence. The remaining
+providers and advanced features are not implemented yet.
 
 ```bash
-voyager "explain src/main.rs"     # one-shot, streams the answer
-voyager chat                      # interactive session
+voyager "explain src/main.rs"      # one-shot, streams the answer
+voyager chat                       # interactive session
 voyager --auto-approve "fix tests" # approve writes/shell without prompting
+voyager --list-sessions            # show saved sessions
+voyager --resume SESSION_ID        # continue a saved session
+voyager --resume SESSION_ID "and add tests"  # one follow-up prompt
 voyager --help
 ```
 
@@ -25,6 +28,26 @@ One-shot and chat modes stream model text and print one line per tool call. The
 agent can read, write, edit and list files, search contents and file names, and
 run commands. Every tool call goes through the permission gate; command output
 is bounded and failed or malformed calls are returned to the model as errors.
+
+## Context and sessions
+
+Before each request the agent discovers `AGENTS.md` from the user config
+directory (`$XDG_CONFIG_HOME/voyager/AGENTS.md`) and from the project hierarchy,
+walking from the detected project root down to the current directory.
+Instructions are injected once and refreshed in place. The system message also
+lists files read, modified, and created during the session.
+
+Context size is estimated as characters / 4. When the conversation exceeds the
+budget, the agent first trims obsolete tool output, then summarizes older turns
+through the model. Summaries preserve task goals, constraints, decisions, and
+relevant file and tool state; a deterministic fallback is used if summarization
+fails.
+
+Sessions are stored as one JSON file per session in the platform user data
+directory. Writes are atomic (temporary file plus rename), the previous version
+is kept as a backup, and an interrupted run is autosaved after each turn and
+tool result. If the main file is truncated, loading falls back to the backup.
+Set `VOYAGER_DATA_DIR` to override the session directory.
 
 ## Configuration
 
@@ -42,6 +65,7 @@ elsewhere. Every field is optional:
   "base_url": "https://api.openai.com/v1",
   "timeout": 120,
   "max_iterations": 25,
+  "max_context_tokens": 32000,
   "auto_approve": false,
   "permissions": {
     "run_command": "ask",
@@ -66,7 +90,9 @@ escapes.
 | `VOYAGER_BASE_URL`     | API base URL of the OpenAI-compatible API  |
 | `VOYAGER_TIMEOUT`      | Connection and stream idle timeout, secs   |
 | `VOYAGER_MAX_ITERATIONS` | Agent loop iteration cap                 |
+| `VOYAGER_MAX_CONTEXT_TOKENS` | Estimated context budget (chars / 4)  |
 | `VOYAGER_AUTO_APPROVE` | `true`/`false`, skip prompts for `ask` tools |
+| `VOYAGER_DATA_DIR`     | Override the session directory             |
 | `VOYAGER_API_KEY`      | API key (falls back to `OPENAI_API_KEY`)   |
 
 API keys are read from the environment only; they are never written to the

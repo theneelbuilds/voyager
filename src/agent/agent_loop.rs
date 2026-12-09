@@ -14,8 +14,10 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use crate::agent::planner::{build_request, build_system_prompt};
 use crate::agent::state::{Cancellation, Conversation};
 use crate::config::Settings;
+use crate::context::ContextManager;
 use crate::permissions::{Permissions, Policy, TerminalConfirmer, Workspace};
 use crate::providers::{Message, Provider, Role, StreamEvent, ToolCall};
+use crate::sessions::{SessionRecorder, ToolExecution, now_secs};
 use crate::tools::{ToolContext, ToolOutput, ToolRegistry};
 
 /// Result of a single agent run.
@@ -138,21 +140,44 @@ pub async fn run_agent_with_provider(
     provider: &dyn Provider,
     settings: &Settings,
     workspace_root: &str,
-    initial_prompt: &str,
+    messages: Vec<Message>,
+    mut session: Option<&mut SessionRecorder>,
     ui: &mut dyn AgentUi,
 ) -> Result<AgentResult> {
     let tools = ToolRegistry::with_builtin_tools();
     let workspace = Workspace::new(workspace_root)
         .with_context(|| format!("invalid workspace root {workspace_root}"))?;
-    let system_prompt = build_system_prompt(&workspace.root().display().to_string(), &tools);
-    let mut conversation = Conversation::new(Some(system_prompt), settings.max_iterations);
-    conversation.add_message(Message::user(initial_prompt));
+    let base_prompt = build_system_prompt(&workspace.root().display().to_string(), &tools);
+    let cwd = project_cwd(&workspace);
+    let mut context = ContextManager::new(
+        workspace.root(),
+        &cwd,
+        base_prompt,
+        settings.max_context_tokens,
+    );
+
+    let mut conversation = Conversation::new(None, settings.max_iterations);
+    conversation.messages = messages;
+    context.refresh_system_message(&mut conversation.messages);
+
+    if let Some(session) = session.as_deref_mut() {
+        session.snapshot(&conversation.messages, None)?;
+    }
 
     let permissions = build_permissions(settings);
     let ctx = ToolContext::new(workspace, permissions, conversation.cancellation.clone());
 
     let interrupt = spawn_interrupt(conversation.cancellation.clone());
-    let outcome = run_loop(provider, &tools, &mut conversation, &ctx, ui).await;
+    let outcome = run_loop(
+        provider,
+        &tools,
+        &mut conversation,
+        &mut context,
+        &ctx,
+        session,
+        ui,
+    )
+    .await;
     interrupt.abort();
     let completed = outcome?;
 
@@ -160,6 +185,14 @@ pub async fn run_agent_with_provider(
         conversation,
         completed,
     })
+}
+
+/// The current directory when it is inside the workspace, otherwise its root.
+fn project_cwd(workspace: &Workspace) -> std::path::PathBuf {
+    std::env::current_dir()
+        .ok()
+        .filter(|dir| dir.starts_with(workspace.root()))
+        .unwrap_or_else(|| workspace.root().to_path_buf())
 }
 
 /// Cancel the run when the user presses Ctrl+C.
@@ -187,7 +220,9 @@ async fn run_loop(
     provider: &dyn Provider,
     tools: &ToolRegistry,
     conversation: &mut Conversation,
+    context: &mut ContextManager,
     ctx: &ToolContext,
+    mut session: Option<&mut SessionRecorder>,
     ui: &mut dyn AgentUi,
 ) -> Result<bool> {
     while conversation.can_continue() {
@@ -197,6 +232,9 @@ async fn run_loop(
         }
         conversation.next_iteration();
 
+        context
+            .prepare_messages(provider, &mut conversation.messages)
+            .await?;
         let request = build_request(&conversation.messages, tools, None);
         let mut events = provider
             .chat_stream(request)
@@ -259,6 +297,9 @@ async fn run_loop(
             Message::tool_calls(accumulated_text, pending_calls.values().cloned().collect())
         };
         conversation.add_message(assistant_message);
+        if let Some(session) = session.as_deref_mut() {
+            session.snapshot(&conversation.messages, None)?;
+        }
 
         if pending_calls.is_empty() {
             ui.response_complete();
@@ -266,10 +307,21 @@ async fn run_loop(
         }
 
         for call in pending_calls.values() {
+            context.before_tool(call, &ctx.workspace);
             ui.tool_call(call);
             let output = tools.execute(call, ctx).await;
             ui.tool_result(call, &output);
-            conversation.add_message(Message::tool(&call.id, output.content));
+            conversation.add_message(Message::tool(&call.id, output.content.clone()));
+            if let Some(session) = session.as_deref_mut() {
+                let execution = ToolExecution {
+                    tool: call.name.clone(),
+                    arguments: call.arguments.clone(),
+                    result: output.content,
+                    is_error: output.is_error,
+                    timestamp: now_secs(),
+                };
+                session.snapshot(&conversation.messages, Some(execution))?;
+            }
         }
     }
 
@@ -283,21 +335,28 @@ pub async fn run_once_with_provider(
     settings: &Settings,
     workspace_root: &str,
     prompt: &str,
+    session: Option<&mut SessionRecorder>,
     ui: &mut dyn AgentUi,
 ) -> Result<String> {
-    let result = run_agent_with_provider(provider, settings, workspace_root, prompt, ui).await?;
+    let messages = vec![Message::user(prompt)];
+    let result =
+        run_agent_with_provider(provider, settings, workspace_root, messages, session, ui).await?;
+    Ok(extract_final_text(&result))
+}
+
+/// Return the last assistant message from a run.
+pub fn extract_final_text(result: &AgentResult) -> String {
     if !result.completed {
         tracing::debug!("agent run stopped before producing a final answer");
     }
-    let final_text = result
+    result
         .conversation
         .messages
         .iter()
         .rev()
         .find(|message| message.role == Role::Assistant && message.tool_calls.is_empty())
         .map(|message| message.content.clone())
-        .unwrap_or_default();
-    Ok(final_text)
+        .unwrap_or_default()
 }
 
 /// Run an interactive session, reading prompts from stdin.
@@ -305,14 +364,27 @@ pub async fn run_interactive(
     provider: &dyn Provider,
     settings: &Settings,
     workspace_root: &str,
+    mut session: Option<&mut SessionRecorder>,
 ) -> Result<()> {
     let tools = ToolRegistry::with_builtin_tools();
     let workspace = Workspace::new(workspace_root)
         .with_context(|| format!("invalid workspace root {workspace_root}"))?;
-    let system_prompt = build_system_prompt(&workspace.root().display().to_string(), &tools);
-    let permissions = build_permissions(settings);
+    let base_prompt = build_system_prompt(&workspace.root().display().to_string(), &tools);
+    let cwd = project_cwd(&workspace);
+    let mut context = ContextManager::new(
+        workspace.root(),
+        &cwd,
+        base_prompt,
+        settings.max_context_tokens,
+    );
 
-    let mut conversation = Conversation::new(Some(system_prompt), settings.max_iterations);
+    let mut conversation = Conversation::new(None, settings.max_iterations);
+    if let Some(session) = session.as_ref() {
+        conversation.messages = session.messages();
+    }
+    context.refresh_system_message(&mut conversation.messages);
+
+    let permissions = build_permissions(settings);
     let interrupt = spawn_interrupt(conversation.cancellation.clone());
     let mut ui = TerminalUi::new();
     let mut stdin = BufReader::new(tokio::io::stdin());
@@ -346,6 +418,9 @@ pub async fn run_interactive(
 
         conversation.reset_iterations();
         conversation.add_message(Message::user(input));
+        if let Some(session) = session.as_deref_mut() {
+            session.snapshot(&conversation.messages, None)?;
+        }
 
         let ctx = ToolContext::new(
             workspace.clone(),
@@ -353,7 +428,16 @@ pub async fn run_interactive(
             conversation.cancellation.clone(),
         );
 
-        run_loop(provider, &tools, &mut conversation, &ctx, &mut ui).await?;
+        run_loop(
+            provider,
+            &tools,
+            &mut conversation,
+            &mut context,
+            &ctx,
+            session.as_deref_mut(),
+            &mut ui,
+        )
+        .await?;
         if conversation.cancellation.is_cancelled() {
             break;
         }
@@ -439,6 +523,31 @@ mod tests {
         conversation
     }
 
+    async fn run_test_loop(
+        provider: &dyn Provider,
+        tools: &ToolRegistry,
+        conversation: &mut Conversation,
+        ctx: &ToolContext,
+        dir: &TempDir,
+    ) -> Result<bool> {
+        let mut context = ContextManager::new(
+            dir.path(),
+            dir.path(),
+            "test system prompt".to_string(),
+            100_000,
+        );
+        run_loop(
+            provider,
+            tools,
+            conversation,
+            &mut context,
+            ctx,
+            None,
+            &mut SilentUi,
+        )
+        .await
+    }
+
     #[tokio::test]
     async fn agent_loop_completes_without_tools() {
         let provider = MockProvider::text("Done.");
@@ -447,14 +556,15 @@ mod tests {
         let dir = TempDir::new("agent-loop");
         let ctx = test_context(&dir);
 
-        let completed = run_loop(&provider, &tools, &mut conversation, &ctx, &mut SilentUi)
+        let completed = run_test_loop(&provider, &tools, &mut conversation, &ctx, &dir)
             .await
             .expect("loop runs");
 
         assert!(completed);
-        assert_eq!(conversation.messages.len(), 2);
-        assert_eq!(conversation.messages[1].role, Role::Assistant);
-        assert_eq!(conversation.messages[1].content, "Done.");
+        assert_eq!(conversation.messages.len(), 3);
+        assert_eq!(conversation.messages[0].role, Role::System);
+        assert_eq!(conversation.messages[2].role, Role::Assistant);
+        assert_eq!(conversation.messages[2].content, "Done.");
     }
 
     #[tokio::test]
@@ -482,16 +592,16 @@ mod tests {
         let mut conversation = new_conversation(5);
         let ctx = test_context(&dir);
 
-        let completed = run_loop(&provider, &tools, &mut conversation, &ctx, &mut SilentUi)
+        let completed = run_test_loop(&provider, &tools, &mut conversation, &ctx, &dir)
             .await
             .expect("loop runs");
 
         assert!(completed);
-        assert_eq!(conversation.messages.len(), 4);
-        assert_eq!(conversation.messages[1].role, Role::Assistant);
-        assert_eq!(conversation.messages[2].role, Role::Tool);
-        assert!(conversation.messages[2].content.contains("hello world"));
-        assert_eq!(conversation.messages[3].role, Role::Assistant);
+        assert_eq!(conversation.messages.len(), 5);
+        assert_eq!(conversation.messages[2].role, Role::Assistant);
+        assert_eq!(conversation.messages[3].role, Role::Tool);
+        assert!(conversation.messages[3].content.contains("hello world"));
+        assert_eq!(conversation.messages[4].role, Role::Assistant);
     }
 
     #[tokio::test]
@@ -511,7 +621,7 @@ mod tests {
         let dir = TempDir::new("iter-limit");
         let ctx = test_context(&dir);
 
-        let completed = run_loop(&provider, &tools, &mut conversation, &ctx, &mut SilentUi)
+        let completed = run_test_loop(&provider, &tools, &mut conversation, &ctx, &dir)
             .await
             .expect("loop runs");
 
@@ -542,12 +652,12 @@ mod tests {
         let mut conversation = new_conversation(5);
         let ctx = test_context(&dir);
 
-        let completed = run_loop(&provider, &tools, &mut conversation, &ctx, &mut SilentUi)
+        let completed = run_test_loop(&provider, &tools, &mut conversation, &ctx, &dir)
             .await
             .expect("loop runs");
 
         assert!(completed);
-        let tool_message = &conversation.messages[2];
+        let tool_message = &conversation.messages[3];
         assert_eq!(tool_message.role, Role::Tool);
         assert!(tool_message.content.contains("not valid JSON"));
     }
@@ -584,7 +694,7 @@ mod tests {
         let mut conversation = new_conversation(5);
         let ctx = test_context(&dir);
 
-        let completed = run_loop(&provider, &tools, &mut conversation, &ctx, &mut SilentUi)
+        let completed = run_test_loop(&provider, &tools, &mut conversation, &ctx, &dir)
             .await
             .expect("loop runs");
 
@@ -622,12 +732,12 @@ mod tests {
         let mut conversation = new_conversation(5);
         let ctx = denying_context(&dir);
 
-        let completed = run_loop(&provider, &tools, &mut conversation, &ctx, &mut SilentUi)
+        let completed = run_test_loop(&provider, &tools, &mut conversation, &ctx, &dir)
             .await
             .expect("loop runs");
 
         assert!(completed);
-        let tool_message = &conversation.messages[2];
+        let tool_message = &conversation.messages[3];
         assert_eq!(tool_message.role, Role::Tool);
         assert!(tool_message.content.contains("permission denied"));
         assert!(!dir.path().join("a.txt").exists());
@@ -656,12 +766,12 @@ mod tests {
         let mut conversation = new_conversation(5);
         let ctx = test_context(&dir);
 
-        let completed = run_loop(&provider, &tools, &mut conversation, &ctx, &mut SilentUi)
+        let completed = run_test_loop(&provider, &tools, &mut conversation, &ctx, &dir)
             .await
             .expect("loop runs");
 
         assert!(completed);
-        let tool_message = &conversation.messages[2];
+        let tool_message = &conversation.messages[3];
         assert_eq!(tool_message.role, Role::Tool);
         assert!(tool_message.content.contains("outside the workspace"));
     }
@@ -684,7 +794,7 @@ mod tests {
         let ctx = test_context(&dir);
         conversation.cancellation.cancel();
 
-        let completed = run_loop(&provider, &tools, &mut conversation, &ctx, &mut SilentUi)
+        let completed = run_test_loop(&provider, &tools, &mut conversation, &ctx, &dir)
             .await
             .expect("loop runs");
 
@@ -703,7 +813,7 @@ mod tests {
         let dir = TempDir::new("model-error");
         let ctx = test_context(&dir);
 
-        let error = run_loop(&provider, &tools, &mut conversation, &ctx, &mut SilentUi)
+        let error = run_test_loop(&provider, &tools, &mut conversation, &ctx, &dir)
             .await
             .expect_err("model error propagates");
         assert!(error.to_string().contains("rate limited"));
@@ -720,6 +830,7 @@ mod tests {
             &settings,
             &dir.path().display().to_string(),
             "hello",
+            None,
             &mut SilentUi,
         )
         .await
