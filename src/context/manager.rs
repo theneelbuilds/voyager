@@ -384,6 +384,24 @@ impl ContextManager {
 
         Ok(())
     }
+
+    /// Compact on request, even when the conversation is inside the budget.
+    pub async fn compact_now(
+        &mut self,
+        provider: &dyn Provider,
+        messages: &mut Vec<Message>,
+    ) -> Result<()> {
+        self.refresh_system_message(messages);
+        let compacted = compaction::compact_forced(
+            provider,
+            std::mem::take(messages),
+            self.max_context_tokens,
+            self.keep_recent_messages,
+        )
+        .await?;
+        *messages = compacted;
+        Ok(())
+    }
 }
 
 #[cfg(test)]

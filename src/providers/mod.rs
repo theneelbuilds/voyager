@@ -10,10 +10,18 @@ use tokio::sync::mpsc;
 
 use crate::config::Settings;
 
+pub mod anthropic;
 pub mod openai;
 
 #[cfg(test)]
 pub mod mock;
+
+/// Default OpenRouter endpoint.
+const OPENROUTER_BASE_URL: &str = "https://openrouter.ai/api/v1";
+/// Default local Ollama endpoint (OpenAI-compatible).
+const OLLAMA_BASE_URL: &str = "http://localhost:11434/v1";
+/// Default Anthropic endpoint.
+const ANTHROPIC_BASE_URL: &str = "https://api.anthropic.com/v1";
 
 /// Boxed future used by the provider trait so it stays object safe.
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -189,7 +197,9 @@ pub enum ProviderError {
     #[error("invalid stream payload: {0}")]
     InvalidPayload(String),
     /// The configured provider is not implemented.
-    #[error("unsupported provider {0:?}; supported providers: openai")]
+    #[error(
+        "unsupported provider {0:?}; supported providers: openai, openrouter, anthropic, ollama"
+    )]
     UnsupportedProvider(String),
 }
 
@@ -211,12 +221,40 @@ pub trait Provider: Send + Sync {
 
 /// Build the provider selected by `settings`.
 pub fn build(settings: &Settings) -> Result<Box<dyn Provider>, ProviderError> {
+    let timeout = settings.timeout_duration();
+    // A provider-specific default endpoint is used unless the configured base
+    // URL was explicitly changed from the built-in OpenAI default.
+    let base_url = |fallback: &'static str| {
+        if settings.base_url == crate::config::DEFAULT_BASE_URL {
+            fallback.to_string()
+        } else {
+            settings.base_url.clone()
+        }
+    };
+
     match settings.provider.as_str() {
         "openai" | "openai-compatible" => Ok(Box::new(openai::OpenAiProvider::new(
             settings.base_url.clone(),
             settings.api_key.clone(),
             settings.model.clone(),
-            settings.timeout_duration(),
+            timeout,
+        )?)),
+        "openrouter" => Ok(Box::new(openai::OpenAiProvider::openrouter(
+            base_url(OPENROUTER_BASE_URL),
+            settings.api_key.clone(),
+            settings.model.clone(),
+            timeout,
+        )?)),
+        "ollama" => Ok(Box::new(openai::OpenAiProvider::ollama(
+            base_url(OLLAMA_BASE_URL),
+            settings.model.clone(),
+            timeout,
+        )?)),
+        "anthropic" => Ok(Box::new(anthropic::AnthropicProvider::new(
+            base_url(ANTHROPIC_BASE_URL),
+            settings.api_key.clone().unwrap_or_default(),
+            settings.model.clone(),
+            timeout,
         )?)),
         other => Err(ProviderError::UnsupportedProvider(other.to_string())),
     }
@@ -300,5 +338,38 @@ mod tests {
         let settings = Settings::default();
         let provider = build(&settings).expect("builds");
         assert_eq!(provider.name(), "openai");
+    }
+
+    #[test]
+    fn build_creates_openrouter_ollama_and_anthropic_providers() {
+        let mut settings = Settings {
+            provider: "openrouter".to_string(),
+            api_key: Some("sk-or".to_string()),
+            ..Settings::default()
+        };
+        assert_eq!(build(&settings).expect("builds").name(), "openrouter");
+
+        settings.provider = "ollama".to_string();
+        settings.api_key = None;
+        assert_eq!(build(&settings).expect("builds").name(), "ollama");
+
+        settings.provider = "anthropic".to_string();
+        settings.api_key = Some("sk-ant".to_string());
+        assert_eq!(build(&settings).expect("builds").name(), "anthropic");
+    }
+
+    #[test]
+    fn unsupported_provider_error_lists_the_supported_set() {
+        let settings = Settings {
+            provider: "nope".to_string(),
+            ..Settings::default()
+        };
+        let message = match build(&settings) {
+            Ok(_) => panic!("provider must be rejected"),
+            Err(error) => error.to_string(),
+        };
+        for name in ["openai", "openrouter", "anthropic", "ollama"] {
+            assert!(message.contains(name), "{message}");
+        }
     }
 }

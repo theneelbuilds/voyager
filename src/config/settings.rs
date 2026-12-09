@@ -51,6 +51,10 @@ pub const ENV_AUTO_APPROVE: &str = "VOYAGER_AUTO_APPROVE";
 pub const ENV_API_KEY: &str = "VOYAGER_API_KEY";
 /// Conventional fallback variable for the API key.
 pub const ENV_API_KEY_FALLBACK: &str = "OPENAI_API_KEY";
+/// Conventional fallback for OpenRouter.
+pub const ENV_OPENROUTER_API_KEY: &str = "OPENROUTER_API_KEY";
+/// Conventional fallback for Anthropic.
+pub const ENV_ANTHROPIC_API_KEY: &str = "ANTHROPIC_API_KEY";
 
 /// Resolved application settings.
 #[derive(Clone, PartialEq, Deserialize)]
@@ -176,9 +180,14 @@ impl Settings {
                 format!("{ENV_AUTO_APPROVE} must be true or false, got {value:?}")
             })?;
         }
-        if let Some(key) =
-            non_empty(get(ENV_API_KEY)).or_else(|| non_empty(get(ENV_API_KEY_FALLBACK)))
-        {
+        if let Some(key) = non_empty(get(ENV_API_KEY)).or_else(|| {
+            let fallback = match self.provider.as_str() {
+                "openrouter" => ENV_OPENROUTER_API_KEY,
+                "anthropic" => ENV_ANTHROPIC_API_KEY,
+                _ => ENV_API_KEY_FALLBACK,
+            };
+            non_empty(get(fallback))
+        }) {
             self.api_key = Some(key);
         }
         Ok(())
@@ -367,6 +376,27 @@ mod tests {
             ]))
             .expect("env applies");
         assert_eq!(settings.api_key.as_deref(), Some("sk-primary"));
+    }
+
+    #[test]
+    fn provider_specific_api_key_fallbacks_apply() {
+        let mut settings = Settings::default();
+        settings
+            .apply_env(env(&[
+                (ENV_PROVIDER, "openrouter"),
+                (ENV_OPENROUTER_API_KEY, "sk-or"),
+            ]))
+            .expect("env applies");
+        assert_eq!(settings.api_key.as_deref(), Some("sk-or"));
+
+        let mut settings = Settings::default();
+        settings
+            .apply_env(env(&[
+                (ENV_PROVIDER, "anthropic"),
+                (ENV_ANTHROPIC_API_KEY, "sk-ant"),
+            ]))
+            .expect("env applies");
+        assert_eq!(settings.api_key.as_deref(), Some("sk-ant"));
     }
 
     #[test]

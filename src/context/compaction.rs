@@ -108,7 +108,30 @@ pub async fn compact(
     budget_tokens: usize,
     keep_recent: usize,
 ) -> Result<Vec<Message>> {
-    if estimate_messages_tokens(&messages) <= budget_tokens {
+    compact_inner(provider, messages, budget_tokens, keep_recent, false).await
+}
+
+/// Compact even when the conversation is already inside the budget.
+///
+/// Used by the explicit `/compact` command, where the user asked for a summary
+/// regardless of the current size.
+pub async fn compact_forced(
+    provider: &dyn Provider,
+    messages: Vec<Message>,
+    budget_tokens: usize,
+    keep_recent: usize,
+) -> Result<Vec<Message>> {
+    compact_inner(provider, messages, budget_tokens, keep_recent, true).await
+}
+
+async fn compact_inner(
+    provider: &dyn Provider,
+    messages: Vec<Message>,
+    budget_tokens: usize,
+    keep_recent: usize,
+    force: bool,
+) -> Result<Vec<Message>> {
+    if !force && estimate_messages_tokens(&messages) <= budget_tokens {
         return Ok(messages);
     }
 

@@ -23,10 +23,16 @@ const MAX_ERROR_BODY: usize = 500;
 type EventSender = mpsc::UnboundedSender<Result<StreamEvent, ProviderError>>;
 
 /// Client for APIs that implement the OpenAI chat completions protocol.
+///
+/// OpenAI, OpenRouter and Ollama all speak this protocol, so they share one
+/// implementation. Only the identity, endpoint and whether an API key is
+/// required differ.
 pub struct OpenAiProvider {
     client: reqwest::Client,
+    name: &'static str,
     base_url: String,
     api_key: Option<String>,
+    requires_api_key: bool,
     model: String,
     idle_timeout: Duration,
 }
@@ -42,6 +48,36 @@ impl OpenAiProvider {
         model: impl Into<String>,
         timeout: Duration,
     ) -> Result<Self, ProviderError> {
+        Self::with_identity("openai", base_url, api_key, true, model, timeout)
+    }
+
+    /// OpenRouter uses the OpenAI wire format with its own endpoint and key.
+    pub fn openrouter(
+        base_url: impl Into<String>,
+        api_key: Option<String>,
+        model: impl Into<String>,
+        timeout: Duration,
+    ) -> Result<Self, ProviderError> {
+        Self::with_identity("openrouter", base_url, api_key, true, model, timeout)
+    }
+
+    /// Ollama exposes an OpenAI-compatible endpoint that needs no API key.
+    pub fn ollama(
+        base_url: impl Into<String>,
+        model: impl Into<String>,
+        timeout: Duration,
+    ) -> Result<Self, ProviderError> {
+        Self::with_identity("ollama", base_url, None, false, model, timeout)
+    }
+
+    fn with_identity(
+        name: &'static str,
+        base_url: impl Into<String>,
+        api_key: Option<String>,
+        requires_api_key: bool,
+        model: impl Into<String>,
+        timeout: Duration,
+    ) -> Result<Self, ProviderError> {
         let client = reqwest::Client::builder()
             .connect_timeout(timeout)
             .build()
@@ -50,8 +86,10 @@ impl OpenAiProvider {
             })?;
         Ok(Self {
             client,
+            name,
             base_url: base_url.into().trim_end_matches('/').to_string(),
             api_key,
+            requires_api_key,
             model: model.into(),
             idle_timeout: timeout,
         })
@@ -64,7 +102,7 @@ impl OpenAiProvider {
 
 impl Provider for OpenAiProvider {
     fn name(&self) -> &'static str {
-        "openai"
+        self.name
     }
 
     fn chat_stream<'a>(
@@ -72,12 +110,11 @@ impl Provider for OpenAiProvider {
         request: ChatRequest,
     ) -> BoxFuture<'a, Result<EventStream, ProviderError>> {
         Box::pin(async move {
-            let api_key = self
-                .api_key
-                .as_deref()
-                .filter(|key| !key.trim().is_empty())
-                .ok_or_else(|| ProviderError::MissingApiKey(self.name().to_string()))?
-                .to_string();
+            let api_key = self.api_key.as_deref().filter(|key| !key.trim().is_empty());
+            if self.requires_api_key && api_key.is_none() {
+                return Err(ProviderError::MissingApiKey(self.name.to_string()));
+            }
+            let api_key = api_key.map(str::to_string);
 
             tracing::debug!(
                 provider = self.name(),
@@ -88,21 +125,24 @@ impl Provider for OpenAiProvider {
                 "sending completion request"
             );
 
-            let response = self
+            let mut http_request = self
                 .client
                 .post(self.completions_url())
-                .bearer_auth(&api_key)
-                .json(&request_body(&self.model, &request))
-                .send()
-                .await
-                .map_err(|error| ProviderError::Http(scrub(&error.to_string(), Some(&api_key))))?;
+                .json(&request_body(&self.model, &request));
+            if let Some(api_key) = api_key.as_deref() {
+                http_request = http_request.bearer_auth(api_key);
+            }
+
+            let response = http_request.send().await.map_err(|error| {
+                ProviderError::Http(scrub(&error.to_string(), api_key.as_deref()))
+            })?;
 
             let status = response.status();
             if !status.is_success() {
                 let body = response.text().await.unwrap_or_default();
                 return Err(ProviderError::Api {
                     status: status.as_u16(),
-                    message: scrub(&truncate(&body, MAX_ERROR_BODY), Some(&api_key)),
+                    message: scrub(&truncate(&body, MAX_ERROR_BODY), api_key.as_deref()),
                 });
             }
 
@@ -120,7 +160,7 @@ impl Provider for OpenAiProvider {
 async fn drive_stream(
     mut response: reqwest::Response,
     sender: EventSender,
-    api_key: String,
+    api_key: Option<String>,
     idle_timeout: Duration,
 ) {
     let mut decoder = SseDecoder::new();
@@ -132,7 +172,7 @@ async fn drive_stream(
             Ok(Err(error)) => {
                 let _ = sender.send(Err(ProviderError::Transport(scrub(
                     &error.to_string(),
-                    Some(&api_key),
+                    api_key.as_deref(),
                 ))));
                 return;
             }
@@ -767,5 +807,44 @@ mod tests {
             .await
             .expect_err("api key is required");
         assert!(matches!(error, ProviderError::MissingApiKey(_)));
+    }
+
+    #[test]
+    fn openrouter_and_ollama_keep_distinct_identities() {
+        let openrouter = OpenAiProvider::openrouter(
+            "https://openrouter.ai/api/v1",
+            Some("sk-or".to_string()),
+            "openai/gpt-4o-mini",
+            Duration::from_secs(1),
+        )
+        .expect("client builds");
+        assert_eq!(openrouter.name(), "openrouter");
+
+        let ollama = OpenAiProvider::ollama(
+            "http://localhost:11434/v1",
+            "llama3.1",
+            Duration::from_secs(1),
+        )
+        .expect("client builds");
+        assert_eq!(ollama.name(), "ollama");
+        assert!(!ollama.requires_api_key);
+    }
+
+    #[tokio::test]
+    async fn ollama_does_not_require_an_api_key() {
+        let provider = OpenAiProvider::ollama(
+            "http://127.0.0.1:1/v1",
+            "llama3.1",
+            Duration::from_millis(200),
+        )
+        .expect("client builds");
+        let error = provider
+            .chat_stream(ChatRequest::new(vec![Message::user("hi")]))
+            .await
+            .expect_err("connection must fail");
+        assert!(
+            !matches!(error, ProviderError::MissingApiKey(_)),
+            "ollama must not demand a key"
+        );
     }
 }

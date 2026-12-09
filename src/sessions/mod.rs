@@ -115,6 +115,53 @@ impl SessionRecorder {
     }
 }
 
+/// Render a session list as a simple aligned table.
+pub fn render_session_list(sessions: &[SessionSummary]) -> String {
+    if sessions.is_empty() {
+        return "No saved sessions.".to_string();
+    }
+
+    let mut out = format!(
+        "{:<20}  {:<16}  {:>4}  {:<12}  TITLE\n",
+        "ID", "UPDATED (UTC)", "MSGS", "MODEL"
+    );
+    for session in sessions {
+        out.push_str(&format!(
+            "{:<20}  {:<16}  {:>4}  {:<12}  {}\n",
+            session.id,
+            format_time(session.updated_at),
+            session.message_count,
+            session.model,
+            session.title
+        ));
+    }
+    out
+}
+
+/// Format Unix seconds as `YYYY-MM-DD HH:MM` in UTC.
+pub fn format_time(seconds: u64) -> String {
+    let days = (seconds / 86_400) as i64;
+    let seconds_of_day = seconds % 86_400;
+    let (year, month, day) = civil_from_days(days);
+    let hour = seconds_of_day / 3_600;
+    let minute = (seconds_of_day % 3_600) / 60;
+    format!("{year:04}-{month:02}-{day:02} {hour:02}:{minute:02}")
+}
+
+/// Convert days since 1970-01-01 to a civil (year, month, day) date.
+fn civil_from_days(days: i64) -> (i64, u64, u64) {
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let year = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    (if month <= 2 { year + 1 } else { year }, month, day)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -172,5 +219,31 @@ mod tests {
         let first = generate_id();
         let second = generate_id();
         assert_ne!(first, second);
+    }
+
+    #[test]
+    fn formats_unix_time_as_utc() {
+        assert_eq!(format_time(0), "1970-01-01 00:00");
+        assert_eq!(format_time(1_700_000_000), "2023-11-14 22:13");
+    }
+
+    #[test]
+    fn renders_an_aligned_session_table() {
+        let empty = render_session_list(&[]);
+        assert_eq!(empty, "No saved sessions.");
+
+        let table = render_session_list(&[SessionSummary {
+            id: "abc".to_string(),
+            title: "Fix the build".to_string(),
+            cwd: "/tmp".to_string(),
+            provider: "openai".to_string(),
+            model: "gpt-test".to_string(),
+            updated_at: 0,
+            message_count: 3,
+        }]);
+        assert!(table.contains("ID"));
+        assert!(table.contains("abc"));
+        assert!(table.contains("1970-01-01 00:00"));
+        assert!(table.contains("Fix the build"));
     }
 }
